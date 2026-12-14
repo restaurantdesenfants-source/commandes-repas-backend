@@ -74,6 +74,23 @@ function holidayFor(date) {
   return null;
 }
 
+// Échappe le texte libre tapé par une école avant de le mettre dans un email.
+function escHtml(str) {
+  return String(str || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// Raison pour laquelle un jour n'est PAS rectifiable (null s'il l'est encore).
+function dayClosedReason(weekKey, dayId) {
+  const closedDay = holidayFor(dateForDay(weekKey, dayId));
+  if (closedDay) {
+    return closedDay.kind === "fermeture"
+      ? `pas de service ce jour-là (cuisine fermée : ${closedDay.label})`
+      : `pas de service ce jour-là (vacances scolaires : ${closedDay.label})`;
+  }
+  if (!isDayCorrectionOpen(weekKey, dayId)) return "il est plus de 9h15 (la rectification est possible jusqu'à 9h15 le jour même)";
+  return null;
+}
+
 // ---------- Utilitaires ----------
 function hashCode(code) {
   return crypto.createHash("sha256").update(code.trim()).digest("hex");
@@ -667,12 +684,55 @@ async function sendCorrectionEmail({ schoolEmail, schoolName, dayLabel, delta, n
   return res.json();
 }
 
-// Email envoyé UNIQUEMENT à la cuisine (jamais à l'école) quand une modification
-// manuelle a été faite depuis la Cuisine (Modifier / commande manquante / encodage
-// mensuel). Liste chaque jour touché, par semaine, avec les valeurs avant → après.
-async function sendAdminEditKitchenEmail({ schoolName, allChangedDays }) {
+// Email envoyé quand une rectification demandée par une école n'a pas pu être
+// prise en compte : l'école reçoit la raison, la cuisine est en copie et voit
+// ce que l'école voulait changer.
+async function sendCorrectionRefusedEmail({ schoolEmail, schoolName, reason, dayLabel, delta, message }) {
   const kitchenEmail = process.env.KITCHEN_EMAIL;
-  if (!kitchenEmail || !allChangedDays.length) return;
+  if (!schoolEmail && !kitchenEmail) return false;
+  const fieldLabels = [["soupe", "Soupe"], ["maternelle", "Maternelle"], ["primaire", "Primaire"], ["primairePlus", "Primaire +"]];
+  const demande = delta
+    ? fieldLabels
+        .map(([k, l]) => (Number(delta[k] || 0) ? `${l} : ${Number(delta[k]) > 0 ? "+" : ""}${Number(delta[k])}` : null))
+        .filter(Boolean)
+        .join(" · ")
+    : "";
+  const html = `
+    <p>Bonjour,</p>
+    <p>Votre demande de rectification${dayLabel ? ` pour <strong>${escHtml(dayLabel)}</strong>` : ""} n'a <strong>pas pu être prise en compte</strong>.</p>
+    <p><strong>Raison :</strong> ${escHtml(reason)}.</p>
+    ${demande ? `<p><strong>Changement demandé :</strong> ${escHtml(demande)}</p>` : ""}
+    ${message ? `<p><strong>Votre message :</strong><br>${escHtml(message).replace(/\n/g, "<br>")}</p>` : ""}
+    <p>Notre équipe en est informée. En cas d'urgence, appelez-nous au 0473 77 53 23 ou au 0483 59 45 77 (SMS si pas de réponse).</p>
+    <p>Merci.</p>
+  `;
+  const to = schoolEmail ? [{ email: schoolEmail, name: schoolName }] : [{ email: kitchenEmail }];
+  const cc = schoolEmail && kitchenEmail ? [{ email: kitchenEmail }] : null;
+  const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+    method: "POST",
+    headers: { accept: "application/json", "content-type": "application/json", "api-key": process.env.BREVO_API_KEY },
+    body: JSON.stringify({
+      sender: { name: process.env.SENDER_NAME || "Restaurant", email: process.env.SENDER_EMAIL },
+      to,
+      ...(cc ? { cc } : {}),
+      subject: `Rectification non prise en compte - ${schoolName}${dayLabel ? ` - ${dayLabel}` : ""}`,
+      htmlContent: html,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Brevo a refusé l'envoi : ${errText}`);
+  }
+  return true;
+}
+
+// Email envoyé quand une modification manuelle a été faite depuis la Cuisine.
+// Via "Modifier" / "commande manquante" (à la demande de l'école) : envoyé à
+// l'école, cuisine en copie. Via l'encodage mensuel : cuisine seule. Liste chaque jour touché, par semaine, avec les valeurs avant → après.
+async function sendAdminEditKitchenEmail({ schoolName, allChangedDays, schoolEmail }) {
+  const kitchenEmail = process.env.KITCHEN_EMAIL;
+  if (!allChangedDays.length) return;
+  if (!kitchenEmail && !schoolEmail) return;
 
   const fieldLabels = [
     ["soupe", "Soupe"],
@@ -702,7 +762,9 @@ async function sendAdminEditKitchenEmail({ schoolName, allChangedDays }) {
 
   const html = `
     <p>Bonjour,</p>
-    <p>Une modification manuelle vient d'être enregistrée depuis la Cuisine pour <strong>${schoolName}</strong> (l'école n'a pas été notifiée) :</p>
+    ${schoolEmail
+      ? `<p>Comme convenu, notre équipe a modifié votre commande pour <strong>${schoolName}</strong>. Voici les changements :</p>`
+      : `<p>Une modification manuelle vient d'être enregistrée depuis la Cuisine pour <strong>${schoolName}</strong> (aucun email école connu : l'école n'a pas été notifiée) :</p>`}
     <table style="border-collapse:collapse;font-family:sans-serif;font-size:14px">
       <tr style="background:#f2efe5">
         <th style="padding:6px 10px;border:1px solid #ddd">Semaine</th>
@@ -711,6 +773,7 @@ async function sendAdminEditKitchenEmail({ schoolName, allChangedDays }) {
       </tr>
       ${lignes}
     </table>
+    ${schoolEmail ? "<p>Si quelque chose ne correspond pas, contactez-nous rapidement.</p><p>Merci.</p>" : ""}
   `;
 
   const res = await fetch("https://api.brevo.com/v3/smtp/email", {
@@ -722,8 +785,9 @@ async function sendAdminEditKitchenEmail({ schoolName, allChangedDays }) {
     },
     body: JSON.stringify({
       sender: { name: process.env.SENDER_NAME || "Restaurant", email: process.env.SENDER_EMAIL },
-      to: [{ email: kitchenEmail }],
-      subject: `Modification manuelle cuisine - ${schoolName}`,
+      to: schoolEmail ? [{ email: schoolEmail, name: schoolName }] : [{ email: kitchenEmail }],
+      ...(schoolEmail && kitchenEmail ? { cc: [{ email: kitchenEmail }] } : {}),
+      subject: schoolEmail ? `Modification de votre commande - ${schoolName}` : `Modification manuelle cuisine - ${schoolName}`,
       htmlContent: html,
     }),
   });
@@ -1323,6 +1387,7 @@ app.post("/api/orders/mine", async (req, res) => {
       id: j.id,
       label: j.label,
       editable: isDayCorrectionOpen(weekKey, j.id) && !holidayFor(dateForDay(weekKey, j.id)),
+      closedReason: dayClosedReason(weekKey, j.id),
       date: dateForDay(weekKey, j.id).toISOString(),
     }));
 
@@ -1350,14 +1415,9 @@ app.post("/api/orders/correction", async (req, res) => {
     if (!JOURS.some((j) => j.id === dayId)) {
       return res.status(400).json({ ok: false, error: "Jour invalide." });
     }
-    if (!isDayCorrectionOpen(weekKey, dayId)) {
-      return res.status(403).json({ ok: false, error: "La fenêtre de rectification (avant 9h15 le jour même) est fermée pour ce jour." });
-    }
-    const closedDay = holidayFor(dateForDay(weekKey, dayId));
-    if (closedDay) {
-      return res.status(403).json({ ok: false, error: closedDay.kind === "fermeture" ? `Pas de service ce jour-là (cuisine fermée : ${closedDay.label}).` : `Pas de service ce jour-là (vacances scolaires : ${closedDay.label}).` });
-    }
 
+    // Le code est vérifié AVANT tout refus : un email de refus ne part jamais
+    // pour quelqu'un qui n'a pas le bon code.
     const nameLower = await resolveSchoolId(schoolName);
     const hash = hashCode(code);
     const school = await getSchool(nameLower);
@@ -1366,8 +1426,26 @@ app.post("/api/orders/correction", async (req, res) => {
     }
 
     const row = await getOrder(weekKey, nameLower);
-    if (!row) {
-      return res.status(404).json({ ok: false, error: "Aucune commande trouvée pour cette semaine." });
+    const dayLabel = JOURS.find((j) => j.id === dayId)?.label || dayId;
+    const reason = !row
+      ? "aucune commande n'a été passée pour cette semaine, il n'y a donc rien à rectifier"
+      : dayClosedReason(weekKey, dayId);
+
+    if (reason) {
+      let refusalEmailSent = false;
+      try {
+        refusalEmailSent = await sendCorrectionRefusedEmail({
+          schoolEmail: (row && row.school_email) || school.school_email,
+          schoolName: (row && row.school_name) || school.school_name,
+          reason,
+          dayLabel,
+          delta,
+        });
+      } catch (e) {
+        console.error("Échec email refus rectification :", e.message);
+      }
+      const msg = reason.charAt(0).toUpperCase() + reason.slice(1);
+      return res.status(403).json({ ok: false, error: `Rectification impossible : ${msg}.`, refusalEmailSent });
     }
 
     const week = row.week || emptyWeek();
@@ -1408,7 +1486,6 @@ app.post("/api/orders/correction", async (req, res) => {
       new_values: { ...newValues, __source: "ecole" },
     });
 
-    const dayLabel = JOURS.find((j) => j.id === dayId)?.label || dayId;
     let emailSent = false;
     let emailError = null;
     try {
@@ -1419,6 +1496,54 @@ app.post("/api/orders/correction", async (req, res) => {
     }
 
     res.json({ ok: true, newValues, emailSent, emailError });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ ok: false, error: "Erreur serveur, réessayez." });
+  }
+});
+
+// Demande de rectification envoyée par une école alors que plus rien n'est
+// rectifiable (heure dépassée, pas de commande, vacances). Rien n'est modifié :
+// l'école reçoit la raison par email, la cuisine est en copie avec son message.
+// La raison est toujours recalculée ici (jamais reprise du navigateur).
+app.post("/api/orders/correction-request", async (req, res) => {
+  try {
+    const { schoolName, code, message } = req.body || {};
+    if (!schoolName || !code) {
+      return res.status(400).json({ ok: false, error: "Informations manquantes." });
+    }
+    const nameLower = await resolveSchoolId(schoolName);
+    const school = await getSchool(nameLower);
+    if (!school || school.code_hash !== hashCode(code)) {
+      return res.status(401).json({ ok: false, error: "Code incorrect pour cette école." });
+    }
+    const weekKey = getISOWeekKeyForDate(new Date());
+    const row = await getOrder(weekKey, nameLower);
+    let reason;
+    if (!row) {
+      reason = "aucune commande n'a été passée pour cette semaine, il n'y a donc rien à rectifier";
+    } else {
+      const reasons = JOURS.map((j) => dayClosedReason(weekKey, j.id));
+      if (reasons.some((r) => !r)) {
+        return res.status(409).json({ ok: false, error: "Certains jours sont encore rectifiables : utilisez le formulaire ci-dessus." });
+      }
+      reason = reasons.some((r) => r.startsWith("il est plus de 9h15"))
+        ? "plus aucun jour n'est rectifiable cette semaine (chaque jour se ferme à 9h15 le jour même)"
+        : reasons[0];
+    }
+    const cleanMessage = String(message || "").trim().slice(0, 1000);
+    let refusalEmailSent = false;
+    try {
+      refusalEmailSent = await sendCorrectionRefusedEmail({
+        schoolEmail: (row && row.school_email) || school.school_email,
+        schoolName: (row && row.school_name) || school.school_name,
+        reason,
+        message: cleanMessage,
+      });
+    } catch (e) {
+      console.error("Échec email demande de rectification :", e.message);
+    }
+    res.json({ ok: true, reason, refusalEmailSent });
   } catch (e) {
     console.error(e);
     res.status(500).json({ ok: false, error: "Erreur serveur, réessayez." });
@@ -1480,7 +1605,7 @@ async function applyAdminDayEdits(schoolName, weekKey, weekUpdates) {
     comment: row ? row.comment : "",
     submitted_at: row ? row.submitted_at : null,
   });
-  return { schoolName: finalSchoolName, changedDays };
+  return { schoolName: finalSchoolName, changedDays, schoolEmail: row ? row.school_email : schoolEmailFallback };
 }
 
 // Modification manuelle des quantités par la cuisine (correction d'un bug signalé
@@ -1497,15 +1622,19 @@ app.post("/api/orders/admin-edit", async (req, res) => {
     if (!schoolName || !weekKey || !week) {
       return res.status(400).json({ ok: false, error: "Informations manquantes." });
     }
-    const { schoolName: finalSchoolName, changedDays } = await applyAdminDayEdits(schoolName, weekKey, week);
+    const { schoolName: finalSchoolName, changedDays, schoolEmail } = await applyAdminDayEdits(schoolName, weekKey, week);
     let kitchenEmailSent = false;
+    let schoolEmailSent = false;
     try {
-      await sendAdminEditKitchenEmail({ schoolName: finalSchoolName, allChangedDays: changedDays });
+      // Modification faite à la demande de l'école : elle reçoit la confirmation,
+      // la cuisine est en copie.
+      await sendAdminEditKitchenEmail({ schoolName: finalSchoolName, allChangedDays: changedDays, schoolEmail });
       kitchenEmailSent = changedDays.length > 0;
+      schoolEmailSent = changedDays.length > 0 && !!schoolEmail;
     } catch (e) {
-      console.error("Échec email cuisine (admin-edit) :", e.message);
+      console.error("Échec email (admin-edit) :", e.message);
     }
-    res.json({ ok: true, kitchenEmailSent });
+    res.json({ ok: true, kitchenEmailSent, schoolEmailSent });
   } catch (e) {
     console.error(e);
     res.status(500).json({ ok: false, error: "Erreur serveur, réessayez." });
