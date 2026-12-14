@@ -367,141 +367,233 @@ function showOrderScreen() {
 let correctionToken = 0;
 async function loadCorrectionCard() {
   const box = document.getElementById("correction-card");
-  box.style.display = "none";
-  box.innerHTML = "";
+  // Le cadre de rectification reste TOUJOURS visible : soit avec le formulaire,
+  // soit avec un message qui explique pourquoi rien n'est rectifiable.
+  box.style.display = "block";
   // Les rectifications concernent toujours UNE fiche : l'implantation affichée
   // (ou l'école elle-même si elle n'a pas d'implantations).
   const corrSchoolName = activeSchoolName();
   const corrLabel = hasImplantations() ? (implantations.find((i) => i.id === currentImpl) || {}).name : "";
   const myToken = ++correctionToken;
+  const weekRange = weekLabelFor(getCurrentWeekMonday());
+
+  function cardShell(inner) {
+    box.innerHTML = `
+      <div class="day-card" style="border-color:#c9a227">
+        <p class="day-card-title">Rectification de la semaine en cours${corrLabel ? ` — ${escapeHtml(corrLabel)}` : ""}</p>
+        <p class="help-text-small" style="margin-top:-8px">Semaine du ${escapeHtml(weekRange)}. Chaque jour reste modifiable jusqu'à 9h15 le jour même.</p>
+        ${inner}
+      </div>`;
+  }
+
+  // Cas où plus rien n'est rectifiable : on affiche la raison, et l'école peut
+  // quand même envoyer sa demande. Elle reçoit la raison par email, la cuisine
+  // est en copie et voit son message.
+  function renderBlocked(reasonText, closedDaysHtml, withMessage = true) {
+    cardShell(`
+      ${closedDaysHtml || ""}
+      <p class="error-text" style="display:block">${escapeHtml(reasonText)}</p>
+      ${withMessage ? `<label class="help-text-small" for="corr-request-msg">Que souhaitiez-vous modifier ? (jour et quantités)</label>
+      <textarea id="corr-request-msg" rows="3" maxlength="1000" style="width:100%;box-sizing:border-box;margin-top:6px;padding:8px;border:1px solid #ddd6c4;border-radius:8px;font:inherit"></textarea>` : ""}
+      <button class="primary-btn" id="btn-send-correction" style="margin-top:10px">Envoyer les rectifications</button>
+      <div id="correction-result"></div>
+    `);
+    document.getElementById("btn-send-correction").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-send-correction");
+      const resultEl = document.getElementById("correction-result");
+      btn.disabled = true;
+      btn.textContent = "Envoi…";
+      resultEl.innerHTML = "";
+      const line = document.createElement("p");
+      try {
+        const r = await fetch("/api/orders/correction-request", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ schoolName: corrSchoolName, code: accessCode, message: withMessage ? document.getElementById("corr-request-msg").value : "" }),
+        });
+        const d = await r.json();
+        if (!d.ok) {
+          line.className = "error-text";
+          line.textContent = d.error || "Envoi impossible, réessayez.";
+        } else {
+          line.className = "confirm-title";
+          line.textContent = d.refusalEmailSent
+            ? "Demande transmise. La rectification n'est pas possible ; vous recevez un email avec la raison, et notre équipe est prévenue."
+            : "Rectification impossible. L'email n'a pas pu partir : appelez-nous au 0473 77 53 23.";
+        }
+      } catch (e) {
+        line.className = "error-text";
+        line.textContent = "Erreur réseau, réessayez.";
+      }
+      line.style.display = "block";
+      resultEl.appendChild(line);
+      btn.textContent = "Envoyer les rectifications";
+      btn.disabled = false;
+    });
+  }
+
+  function closedLine(d) {
+    return `<p class="help-text-small"><strong>${escapeHtml(d.label)}</strong> — clôturé${d.closedReason ? ` : ${escapeHtml(d.closedReason)}` : ""}</p>`;
+  }
+
+  cardShell(`<p class="help-text-small">Chargement…</p>`);
+
+  let data;
   try {
     const res = await fetch("/api/orders/mine", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ schoolName: corrSchoolName, code: accessCode, weekKey: weekKeyFor(getCurrentWeekMonday()) }),
     });
-    const data = await res.json();
-    if (myToken !== correctionToken) return; // l'utilisateur a changé d'onglet entre-temps
-    if (!data.ok || !data.order || !data.days) return;
+    data = await res.json();
+  } catch (e) {
+    data = null;
+  }
+  if (myToken !== correctionToken) return; // l'utilisateur a changé d'onglet entre-temps
 
-    const editableDays = data.days.filter((d) => d.editable);
-    if (!editableDays.length) return; // Plus rien n'est rectifiable cette semaine.
+  if (!data || !data.ok || !Array.isArray(data.days)) {
+    cardShell(`
+      <p class="error-text" style="display:block">${escapeHtml((data && data.error) || "Impossible de vérifier les rectifications pour l'instant.")} Réessayez dans un instant ; si le problème continue, appelez-nous au 0473 77 53 23.</p>
+      <button class="primary-btn" id="btn-retry-correction" style="margin-top:10px">Réessayer</button>
+    `);
+    document.getElementById("btn-retry-correction").addEventListener("click", loadCorrectionCard);
+    return;
+  }
 
-    const deltas = {};
+  if (!data.order) {
+    // Pas de commande : rien à remplir, juste le message (et le bouton, qui
+    // envoie l'email de refus avec la raison).
+    renderBlocked("Aucune commande n'a été passée pour cette semaine : il n'y a donc pas de rectification possible.", "", false);
+    return;
+  }
+
+  const editableDays = data.days.filter((d) => d.editable);
+  if (!editableDays.length) {
+    const allHoliday = data.days.every((d) => d.closedReason && d.closedReason.startsWith("pas de service"));
+    renderBlocked(
+      allHoliday
+        ? "Pas de service cette semaine : aucune rectification possible."
+        : "Il est plus de 9h15 : plus aucun jour n'est rectifiable cette semaine.",
+      data.days.map(closedLine).join("")
+    );
+    return;
+  }
+
+  const deltas = {};
+  editableDays.forEach((d) => {
+    deltas[d.id] = { soupe: 0, maternelle: 0, primaire: 0, primairePlus: 0, dessert: 0 };
+  });
+
+  function renderCorrectionCard() {
+    cardShell(`
+      <div id="correction-days"></div>
+      <button class="primary-btn" id="btn-send-correction" style="margin-top:10px">Envoyer les rectifications</button>
+      <div id="correction-result"></div>
+    `);
+    const daysEl = document.getElementById("correction-days");
     data.days.forEach((d) => {
-      if (d.editable) deltas[d.id] = { soupe: 0, maternelle: 0, primaire: 0, primairePlus: 0, dessert: 0 };
-    });
+      const current = data.order.week[d.id] || emptyDay();
+      const dayBox = document.createElement("div");
+      dayBox.style.marginTop = "14px";
+      dayBox.style.paddingTop = "14px";
+      dayBox.style.borderTop = "1px solid " + "#ddd6c4";
 
-    function renderCorrectionCard() {
-      box.innerHTML = `
-        <div class="day-card" style="border-color:#c9a227">
-          <p class="day-card-title">Rectification de la semaine en cours${corrLabel ? ` — ${escapeHtml(corrLabel)}` : ""}</p>
-          <p class="help-text-small" style="margin-top:-8px">
-            Chaque jour reste modifiable jusqu'à 9h15 le jour même. Passé cette heure, il se ferme automatiquement.
-          </p>
-          <div id="correction-days"></div>
-          <button class="primary-btn" id="btn-send-correction" style="margin-top:10px">Envoyer les rectifications</button>
-          <div id="correction-result"></div>
-        </div>
-      `;
-      const daysEl = document.getElementById("correction-days");
-      data.days.forEach((d) => {
-        const current = data.order.week[d.id] || emptyDay();
-        const dayBox = document.createElement("div");
-        dayBox.style.marginTop = "14px";
-        dayBox.style.paddingTop = "14px";
-        dayBox.style.borderTop = "1px solid " + "#ddd6c4";
-
-        if (!d.editable) {
-          dayBox.innerHTML = `<p class="help-text-small"><strong>${d.label}</strong> — clôturé (9h15 dépassées)</p>`;
-          daysEl.appendChild(dayBox);
-          return;
-        }
-
-        dayBox.innerHTML = `<p class="field-label" style="margin-bottom:10px">${d.label}</p>`;
-        const grid = document.createElement("div");
-        grid.className = "field-grid";
-        CHAMPS.forEach((c) => {
-          const wrap = document.createElement("div");
-          wrap.className = "field-item";
-          wrap.innerHTML = `<label>${c.label}${c.unit ? ` (${c.unit})` : ""} — actuellement ${current[c.id]}</label>`;
-          const input = document.createElement("input");
-          input.type = "text";
-          input.inputMode = "decimal";
-          input.value = 0;
-          input.addEventListener("focus", () => input.select());
-          input.addEventListener("input", () => {
-            deltas[d.id][c.id] = parseDecimal(input.value);
-            updatePreview(d.id);
-          });
-          wrap.appendChild(input);
-          grid.appendChild(wrap);
-        });
-        dayBox.appendChild(grid);
-        const preview = document.createElement("p");
-        preview.className = "help-text-small";
-        preview.id = `preview-${d.id}`;
-        dayBox.appendChild(preview);
+      if (!d.editable) {
+        dayBox.innerHTML = closedLine(d);
         daysEl.appendChild(dayBox);
-        updatePreview(d.id);
-      });
-      document.getElementById("btn-send-correction").addEventListener("click", sendAllCorrections);
-    }
-
-    function updatePreview(dayId) {
-      const current = data.order.week[dayId] || emptyDay();
-      const delta = deltas[dayId];
-      const preview = CHAMPS.map((c) => `${c.label} : ${Math.max(0, Number(current[c.id] || 0) + Number(delta[c.id] || 0))}`).join(" · ");
-      const el = document.getElementById(`preview-${dayId}`);
-      if (el) el.textContent = `Après rectification → ${preview}`;
-    }
-
-    async function sendAllCorrections() {
-      const changedDays = Object.keys(deltas).filter((dayId) => Object.values(deltas[dayId]).some((v) => v !== 0));
-      if (!changedDays.length) return;
-
-      const btn = document.getElementById("btn-send-correction");
-      btn.disabled = true;
-      btn.textContent = "Envoi…";
-      const resultEl = document.getElementById("correction-result");
-      resultEl.innerHTML = "";
-
-      for (const dayId of changedDays) {
-        const dayLabel = JOURS.find((j) => j.id === dayId)?.label || dayId;
-        const line = document.createElement("p");
-        try {
-          const res2 = await fetch("/api/orders/correction", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ schoolName: corrSchoolName, code: accessCode, dayId, delta: deltas[dayId] }),
-          });
-          const data2 = await res2.json();
-          if (!data2.ok) {
-            line.className = "error-text";
-            line.textContent = `${dayLabel} : ${data2.error || "échec de la rectification"}`;
-          } else if (data2.emailSent) {
-            line.className = "confirm-title";
-            line.textContent = `✓ ${dayLabel} : rectifié, email envoyé`;
-          } else {
-            line.className = "error-text";
-            line.textContent = `${dayLabel} : rectifié, mais email échoué (${data2.emailError || "cause inconnue"})`;
-          }
-        } catch (e) {
-          line.className = "error-text";
-          line.textContent = `${dayLabel} : erreur réseau`;
-        }
-        resultEl.appendChild(line);
+        return;
       }
 
-      btn.textContent = "Envoyer les rectifications";
-      btn.disabled = false;
+      dayBox.innerHTML = `<p class="field-label" style="margin-bottom:10px">${d.label}</p>`;
+      const grid = document.createElement("div");
+      grid.className = "field-grid";
+      CHAMPS.forEach((c) => {
+        const wrap = document.createElement("div");
+        wrap.className = "field-item";
+        wrap.innerHTML = `<label>${c.schoolLabel || c.label}${c.unit ? ` (${c.unit})` : ""} — actuellement ${current[c.id]}${c.schoolNote ? `<span class="help-text-small" style="display:block;font-weight:400;margin-top:2px">${c.schoolNote}</span>` : ""}</label>`;
+        const input = document.createElement("input");
+        input.type = "text";
+        input.inputMode = "decimal";
+        input.value = 0;
+        input.addEventListener("focus", () => input.select());
+        input.addEventListener("input", () => {
+          deltas[d.id][c.id] = parseDecimal(input.value);
+          updatePreview(d.id);
+        });
+        wrap.appendChild(input);
+        grid.appendChild(wrap);
+      });
+      dayBox.appendChild(grid);
+      const preview = document.createElement("p");
+      preview.className = "help-text-small";
+      preview.id = `preview-${d.id}`;
+      dayBox.appendChild(preview);
+      daysEl.appendChild(dayBox);
+      updatePreview(d.id);
+    });
+    document.getElementById("btn-send-correction").addEventListener("click", sendAllCorrections);
+  }
+
+  function updatePreview(dayId) {
+    const current = data.order.week[dayId] || emptyDay();
+    const delta = deltas[dayId];
+    const preview = CHAMPS.map((c) => `${c.label} : ${Math.max(0, Number(current[c.id] || 0) + Number(delta[c.id] || 0))}`).join(" · ");
+    const el = document.getElementById(`preview-${dayId}`);
+    if (el) el.textContent = `Après rectification → ${preview}`;
+  }
+
+  async function sendAllCorrections() {
+    const resultEl = document.getElementById("correction-result");
+    const changedDays = Object.keys(deltas).filter((dayId) => Object.values(deltas[dayId]).some((v) => v !== 0));
+    if (!changedDays.length) {
+      resultEl.innerHTML = `<p class="error-text" style="display:block">Aucun changement à envoyer : indiquez une quantité à ajouter (ex. 2) ou à retirer (ex. -2).</p>`;
+      return;
     }
 
-    renderCorrectionCard();
-    box.style.display = "block";
-  } catch (e) {
-    // Pas de rectification possible pour l'instant, on ne bloque rien.
+    const btn = document.getElementById("btn-send-correction");
+    btn.disabled = true;
+    btn.textContent = "Envoi…";
+    resultEl.innerHTML = "";
+    let anyRefused = false;
+
+    for (const dayId of changedDays) {
+      const dayLabel = JOURS.find((j) => j.id === dayId)?.label || dayId;
+      const line = document.createElement("p");
+      line.style.display = "block";
+      try {
+        const res2 = await fetch("/api/orders/correction", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ schoolName: corrSchoolName, code: accessCode, dayId, delta: deltas[dayId] }),
+        });
+        const data2 = await res2.json();
+        if (!data2.ok) {
+          anyRefused = true;
+          line.className = "error-text";
+          line.textContent = `${dayLabel} : ${data2.error || "échec de la rectification"}` +
+            (data2.refusalEmailSent ? " Vous recevez un email avec la raison, et notre équipe est prévenue." : "");
+        } else if (data2.emailSent) {
+          line.className = "confirm-title";
+          line.textContent = `✓ ${dayLabel} : rectifié, email envoyé`;
+        } else {
+          line.className = "error-text";
+          line.textContent = `${dayLabel} : rectifié, mais email échoué (${data2.emailError || "cause inconnue"})`;
+        }
+      } catch (e) {
+        line.className = "error-text";
+        line.textContent = `${dayLabel} : erreur réseau`;
+      }
+      resultEl.appendChild(line);
+    }
+
+    btn.textContent = "Envoyer les rectifications";
+    btn.disabled = false;
+    // Si un jour vient de se fermer (9h15 passées entre-temps), on laisse les
+    // messages affichés quelques secondes puis on rafraîchit le cadre.
+    if (anyRefused) setTimeout(() => { if (myToken === correctionToken) loadCorrectionCard(); }, 8000);
   }
+
+  renderCorrectionCard();
 }
 
 function renderDays() {
@@ -564,7 +656,16 @@ function makeField(dayId, champ, applyToAll) {
   const wrap = document.createElement("div");
   wrap.className = "field-item";
   const label = document.createElement("label");
-  label.textContent = champ.label + (champ.unit ? ` (${champ.unit})` : "");
+  label.textContent = (champ.schoolLabel || champ.label) + (champ.unit ? ` (${champ.unit})` : "");
+  if (champ.schoolNote) {
+    const note = document.createElement("span");
+    note.className = "help-text-small";
+    note.style.display = "block";
+    note.style.fontWeight = "400";
+    note.style.marginTop = "2px";
+    note.textContent = champ.schoolNote;
+    label.appendChild(note);
+  }
   const input = document.createElement("input");
   input.type = "text";
   input.inputMode = "decimal";

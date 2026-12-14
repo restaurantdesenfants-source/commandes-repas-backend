@@ -8,7 +8,12 @@ const JOURS = [
 ];
 
 const CHAMPS = [
-  { id: "soupe", label: "Soupe", unit: "L", step: "0.5" },
+  {
+    id: "soupe", label: "Soupe", unit: "L", step: "0.5",
+    // Texte d'aide affiché uniquement aux écoles (page de commande et rectifications).
+    schoolLabel: "Soupe en plus des menus",
+    schoolNote: "La soupe est déjà comprise dans chaque repas (0,2 L par personne). Indiquez ici uniquement la soupe à commander en plus.",
+  },
   { id: "maternelle", label: "Repas maternelle", unit: "" },
   { id: "primaire", label: "Repas primaire", unit: "" },
   { id: "primairePlus", label: "Repas primaire +", unit: "" },
